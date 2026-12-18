@@ -224,7 +224,7 @@ details.review summary::-webkit-details-marker{display:none}
   <div class="card">
     <span class="tag">報到</span>
     <h2 class="qtitle">你是哪一組的資安熊？</h2>
-    <p class="how">成績會依組別計入排行榜。</p>
+    <p class="how">成績會依組別計入排行榜（只計最近 2 小時內的成績）。</p>
     <div class="field">
       <label for="nick">暱稱</label>
       <input id="nick" maxlength="12" autocomplete="off" placeholder="例如：防火牆小熊">
@@ -337,6 +337,7 @@ const IMG = {"warrior": "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBD
 
 /* ================= 排行榜設定（老師改這裡） =================
    room：場次代碼。換班級或換場次時改一個新名字，排行榜就會重新開始。
+   windowHours：滾動計分的時間範圍。超過這個時間的成績會自動從排行榜消失。
    firebase：保持 null 時是「單機模式」，成績只存在這台裝置。
              貼上 Firebase 專案設定後，就變成全班共用的線上排行榜，例如：
              firebase: {
@@ -348,6 +349,7 @@ const IMG = {"warrior": "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBD
 ============================================================ */
 const BOARD = {
   room: "datasec-2026",
+  windowHours: 2,   // 滾動計分：排行榜只計最近幾小時內完成的成績（改這裡也要同步改 Firebase 規則裡的 7200000）
   firebase: {
     databaseURL: "https://bear-security-game-default-rtdb.asia-southeast1.firebasedatabase.app",
     projectId: "bear-security-game",
@@ -358,7 +360,8 @@ const BOARD = {
 const PENALTY_WRONG = 10, PENALTY_HINT = 20;
 /* 積分規則：測驗分（每題最佳 90、陷阱或過度防禦 30、危險 0，滿分 270）
             ＋ 闖關分（600 − 通關秒數，最低 100）
-   組別積分 = 組員個人積分的平均（四捨五入），每人只計第一次完成的成績 */
+   組別積分 = 組員個人積分的平均（四捨五入）
+   滾動計分：只計最近 windowHours 小時內的成績；這段時間內同組同暱稱只計第一次 */
 const QUIZ_UNIT = 30, GAME_BASE = 600, GAME_MIN = 100;
 
 // o: [文字, 分數, 標記]  標記 1 = 過度防禦、2 = 陷阱選項
@@ -713,8 +716,9 @@ async function loadFirebase(){
   }
   throw lastErr;
 }
+const WINDOW_MS = BOARD.windowHours * 3600 * 1000;
 const Store = {
-  mode:'local', ref:null, ready:null,
+  mode:'local', ref:null, ready:null, offset:0,
   init(){
     if(this.ready) return this.ready;
     this.ready = (async()=>{
@@ -722,42 +726,61 @@ const Store = {
       try{
         await loadFirebase();
         if(!firebase.apps.length) firebase.initializeApp(BOARD.firebase);
-        this.ref = firebase.database().ref('rooms/'+BOARD.room+'/players');
+        const db = firebase.database();
+        this.ref = db.ref('rooms/'+BOARD.room+'/players');
+        // 用 Firebase 伺服器時間，不受玩家裝置時間影響
+        db.ref('.info/serverTimeOffset').on('value', s => { this.offset = s.val() || 0; });
         this.mode = 'online';
       }catch(e){ console.warn('排行榜連線失敗，改用單機模式', e); this.mode = 'local'; }
     })();
     return this.ready;
   },
+  now(){ return Date.now() + (this.mode==='online' ? this.offset : 0); },
+  fresh(p){ return p && typeof p.at==='number' && p.at >= this.now() - WINDOW_MS; },
   key(p){ return p.group+'_'+encodeURIComponent(p.nick).replace(/\./g,'%2E'); },
   localAll(){ try{ return JSON.parse(localStorage.getItem('bearBoard_'+BOARD.room)||'{}'); }catch(e){ return {}; } },
   async submit(rec){
     await this.init();
     const k = this.key(rec);
     if(this.mode==='online'){
-      const r = await this.ref.child(k).transaction(cur => cur===null ? rec : undefined);
-      return r.committed;
+      // 規則：沒有紀錄，或舊紀錄已超過時間範圍，才能寫入；at 必須是伺服器時間
+      const data = {...rec, at: firebase.database.ServerValue.TIMESTAMP};
+      try{
+        await Promise.race([
+          this.ref.child(k).set(data),
+          new Promise((_,no)=>setTimeout(()=>no(new Error('timeout')),12000))
+        ]);
+        return true;
+      }catch(e){
+        if(e && /permission/i.test(e.code||e.message||'')) return false;
+        throw e;
+      }
     }
     const all = this.localAll();
-    if(all[k]) return false;
-    all[k] = rec;
+    if(this.fresh(all[k])) return false;
+    all[k] = {...rec, at: Date.now()};
     try{ localStorage.setItem('bearBoard_'+BOARD.room, JSON.stringify(all)); }catch(e){}
     return true;
   },
+  // 只把時間範圍內的成績交給畫面，並每 30 秒重新篩選一次，讓過期成績自動下榜
   subscribe(cb){
-    let off = ()=>{};
+    let off = ()=>{}, last = [], alive = true;
+    const emit = () => { if(alive) cb(last.filter(p=>this.fresh(p))); };
+    const timer = setInterval(emit, 30000);
     this.init().then(()=>{
+      if(!alive) return;
       if(this.mode==='online'){
-        const h = this.ref.on('value', s => cb(Object.values(s.val()||{})), e => console.warn(e));
+        const h = this.ref.on('value', s => { last = Object.values(s.val()||{}); emit(); }, e => console.warn(e));
         off = () => this.ref.off('value', h);
       } else {
-        const fire = () => cb(Object.values(this.localAll()));
+        const fire = () => { last = Object.values(this.localAll()); emit(); };
         fire();
         const h = e => { if(e.key==='bearBoard_'+BOARD.room) fire(); };
         window.addEventListener('storage', h);
         off = () => window.removeEventListener('storage', h);
       }
     });
-    return () => off();
+    return () => { alive = false; clearInterval(timer); off(); };
   },
   clearLocal(){ try{ localStorage.removeItem('bearBoard_'+BOARD.room); }catch(e){} }
 };
@@ -789,8 +812,8 @@ function playerTable(players){
 }
 function modeNote(){
   return Store.mode==='online'
-    ? `線上排行榜・場次 ${BOARD.room}・即時更新`
-    : '目前是單機模式：只顯示在這台裝置上完成的成績。';
+    ? `線上排行榜・場次 ${BOARD.room}・只計最近 ${BOARD.windowHours} 小時的成績`
+    : `目前是單機模式：只顯示這台裝置最近 ${BOARD.windowHours} 小時的成績。`;
 }
 
 let unsubResult = ()=>{}, unsubBoard = ()=>{};
@@ -847,7 +870,7 @@ function finish(){
   Store.submit(rec).then(ok=>{
     $('submitMsg').innerHTML = ok
       ? `<p class="submitmsg">✅ ${esc(player.group)} 組・${esc(player.nick)} 的成績已登錄：${score} 分</p>`
-      : `<p class="submitmsg warn">這個暱稱在 ${esc(player.group)} 組已經有成績了，每人只計第一次，這次算練習。</p>`;
+      : `<p class="submitmsg warn">這個暱稱在 ${esc(player.group)} 組 ${BOARD.windowHours} 小時內已經有成績了，只計第一次，這次算練習。</p>`;
   }).catch(e=>{
     console.warn(e);
     $('submitMsg').innerHTML = '<p class="submitmsg warn">成績沒有登錄成功（網路或排行榜設定有問題），請告訴老師。</p>';
