@@ -692,7 +692,26 @@ function quizDone(){
 
 /* ---------- 排行榜資料層 ---------- */
 function loadScript(src){
-  return new Promise((ok,no)=>{ const s=document.createElement('script'); s.src=src; s.onload=ok; s.onerror=()=>no(new Error('load '+src)); document.head.appendChild(s); setTimeout(()=>no(new Error('timeout')),10000); });
+  return new Promise((ok,no)=>{
+    const s=document.createElement('script'); s.src=src;
+    const tm=setTimeout(()=>{ s.remove(); no(new Error('timeout '+src)); },10000);
+    s.onload=()=>{ clearTimeout(tm); ok(); };
+    s.onerror=()=>{ clearTimeout(tm); s.remove(); no(new Error('load '+src)); };
+    document.head.appendChild(s);
+  });
+}
+// Firebase 程式庫：先試 Google 官方 CDN，載不到再改用 jsDelivr（部分校園網路或預覽環境會擋 gstatic）
+const FB_CDNS = ['https://www.gstatic.com/firebasejs/10.12.2/', 'https://cdn.jsdelivr.net/npm/firebase@10.12.2/'];
+async function loadFirebase(){
+  let lastErr;
+  for(const base of FB_CDNS){
+    try{
+      await loadScript(base+'firebase-app-compat.js');
+      await loadScript(base+'firebase-database-compat.js');
+      return;
+    }catch(e){ lastErr = e; console.warn('Firebase 程式庫載入失敗，換下一個來源：', e.message); }
+  }
+  throw lastErr;
 }
 const Store = {
   mode:'local', ref:null, ready:null,
@@ -701,8 +720,7 @@ const Store = {
     this.ready = (async()=>{
       if(!BOARD.firebase) return;
       try{
-        await loadScript('https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js');
-        await loadScript('https://www.gstatic.com/firebasejs/10.12.2/firebase-database-compat.js');
+        await loadFirebase();
         if(!firebase.apps.length) firebase.initializeApp(BOARD.firebase);
         this.ref = firebase.database().ref('rooms/'+BOARD.room+'/players');
         this.mode = 'online';
